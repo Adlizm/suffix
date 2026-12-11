@@ -1,122 +1,96 @@
 use super::bitarray::raw::{read_bits, write_bits};
 
+const BLOCKS_PER_SUPER_BLOCK: usize = 64;
+
+const BIT_OFFSET: [u16; 64] = [
+    0, 6, 13, 21, 29, 38, 47, 56, 65, 75, 85, 95, 105, 115, 125, 135, 145, 156, 167, 178, 189, 200,
+    211, 222, 233, 244, 255, 266, 277, 288, 299, 310, 321, 333, 345, 357, 369, 381, 393, 405, 417,
+    429, 441, 453, 465, 477, 489, 501, 513, 525, 537, 549, 561, 573, 585, 597, 609, 621, 633, 645,
+    657, 669, 681, 693,
+];
+
+struct SuperBlock64 {
+    acc: u64,
+    bit_diffs: [u64; 11],
+}
+
 pub struct PrefixSumBuilder {
-    raw: Vec<u8>,
+    superblocks: Vec<SuperBlock64>,
     len: usize,
-    remain: usize,
 
-    sum: usize,
-    saved_sum: usize,
-
-    size_block: u16, // size in bits by a block
-    size_max: u8,    // size in bits occupied by the first number in each block
-    size_i: u8,      // size in bits occupied any non-first number in each block
-
-    numbers_per_block: u8,
+    acc: u64,
 }
 
 impl PrefixSumBuilder {
-    pub fn push(&mut self, value: usize) {
-        assert!(self.remain > 0, "this has already full");
-
+    pub fn push(&mut self, block: u64) {
         let index = self.len;
-        let block = index / self.numbers_per_block as usize;
-        let block_index = index % self.numbers_per_block as usize;
 
-        let block_index_start = self.size_block as usize * block;
+        let super_block = index / BLOCKS_PER_SUPER_BLOCK;
+        let super_block_index = index % BLOCKS_PER_SUPER_BLOCK;
 
-        self.sum += value;
+        self.acc += block.count_ones() as u64;
 
-        if block_index == 0 {
-            self.saved_sum = self.sum;
-            write_bits(
-                &mut self.raw,
-                block_index_start,
-                self.size_max as usize,
-                self.sum,
-            );
+        if super_block_index == 0 {
+            self.superblocks.push(SuperBlock64 {
+                acc: self.acc,
+                bit_diffs: [0; 11],
+            });
         } else {
-            let value = self.sum - self.saved_sum;
-            let max = (1 << (self.size_i as u32 + 1)) - 1;
+            let super_block = &mut self.superblocks[super_block];
 
-            assert!(value <= max, "block sum can't be greater than {max}");
+            let index = BIT_OFFSET[super_block_index - 1] as usize;
+            let size_bits = BIT_OFFSET[super_block_index] as usize - index;
 
-            let index = block_index_start + block_index * self.size_i as usize;
-            write_bits(&mut self.raw, index, self.size_i as usize, value);
+            let value = (self.acc - super_block.acc) << (64 - size_bits);
+
+            write_bits(&mut super_block.bit_diffs, index, size_bits, value);
         }
 
-        self.remain -= 1;
         self.len += 1;
     }
 
     pub fn build(self) -> PrefixSum {
         PrefixSum {
-            raw: self.raw.into_boxed_slice(),
+            superblocks: self.superblocks.into_boxed_slice(),
             len: self.len,
-            size_block: self.size_block,
-            size_max: self.size_max,
-            size_i: self.size_i,
         }
     }
 }
 
 pub struct PrefixSum {
-    raw: Box<[u8]>,
+    superblocks: Box<[SuperBlock64]>,
     len: usize,
-
-    size_block: u16, // size in bits by a block
-    size_max: u8,    // size in bits occupied by the first number in each block
-    size_i: u8,      // size in bits occupied any non-first number in each block
 }
 
 impl PrefixSum {
-    pub fn builder(max_value: usize, max_numbers: usize) -> PrefixSumBuilder {
-        let size_max = max_value.ilog2() + (max_value.count_ones() != 1) as u32;
-        let size_i = size_max.ilog2() + (size_max.count_ones() != 1) as u32;
-
-        let numbers_per_block = max_numbers.ilog2() + (max_numbers.count_ones() != 1) as u32;
-        let size_block = (size_max + size_i * (numbers_per_block - 1)) as usize;
-        let blocks = max_numbers.div_ceil(numbers_per_block as usize);
-
+    pub fn builder() -> PrefixSumBuilder {
         PrefixSumBuilder {
-            raw: vec![0; blocks * size_block],
+            superblocks: vec![],
             len: 0,
-            remain: max_numbers,
-
-            sum: 0,
-            saved_sum: 0,
-
-            size_block: size_block as u16,
-            size_max: size_max as u8,
-            size_i: size_i as u8,
-
-            numbers_per_block: numbers_per_block as u8,
+            acc: 0,
         }
     }
 
-    pub fn get(&self, index: usize) -> usize {
+    pub fn get(&self, index: usize) -> u64 {
         assert!(index <= self.len);
         if index == 0 {
             return 0;
         }
 
-        let numbers_per_block = 1 + (self.size_block - self.size_max as u16) / self.size_i as u16;
-
         let index = index - 1;
-        let block = index / numbers_per_block as usize;
-        let block_index = index % numbers_per_block as usize;
 
-        let block_index_start = self.size_block as usize * block;
+        let super_block = index / BLOCKS_PER_SUPER_BLOCK as usize;
+        let super_block = &self.superblocks[super_block];
+        let super_block_index = index % BLOCKS_PER_SUPER_BLOCK as usize;
 
-        let preffix_sum = read_bits(&self.raw, block_index_start, self.size_max as usize);
-        let index_sum = if block_index == 0 {
+        let preffix_sum = super_block.acc;
+        let index_sum = if super_block_index == 0 {
             0
         } else {
-            let index = block_index_start
-                + (self.size_max as usize)
-                + (self.size_i as usize) * (block_index - 1);
+            let index = BIT_OFFSET[super_block_index] as usize;
+            let size = BIT_OFFSET[super_block_index + 1] as usize - index;
 
-            read_bits(&self.raw, index, self.size_i as usize)
+            read_bits(&super_block.bit_diffs, index, size)
         };
 
         preffix_sum + index_sum

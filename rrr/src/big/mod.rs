@@ -7,60 +7,70 @@ use prefix_sum::PrefixSum;
 mod ptables;
 use ptables::PTables;
 
-use crate::{BitAccess, BitRank, BitSelect};
+use crate::{BitAccess, BitRank, BitSelect, iter::*};
 
 pub struct BigRRR {
     fi: PrefixSum, // w(i) = f(i+1) − f(i)
     qi: PrefixSum, // s(i) = q(i+1) − q(i)
     pi: BitArray,  // p(i) and table(w(i), p(i))
 
-    tables: ptables::PTables,
-
     bits: usize,
-    bits_for_block: u8,
+
+    tables: ptables::PTables,
 }
 
 impl BigRRR {
+    pub fn new(blocks: &[u64]) -> Self {
+        Self::from(IterBlocks::from_blocks(blocks))
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        assert!(bytes.len() > 0 && bytes.len() <= (usize::MAX << 3));
+        Self::from(IterBytes::from_bytes(bytes))
+    }
 
-        let bits = bytes.len() * 8;
+    pub fn from_iter<I>(iter: I) -> Self
+    where
+        I: Clone + Iterator<Item = bool>,
+    {
+        Self::from(IterBits::from_bits(iter))
+    }
 
-        let bits_for_block = if bits.count_ones() == 1 {
-            bits.ilog2()
-        } else {
-            bits.ilog2() + 1
-        } as usize;
-        let blocks = bits.div_ceil(bits_for_block);
+    pub fn from_fn<F>(len: usize, f: F) -> Self
+    where
+        F: Clone + Fn(usize) -> bool,
+    {
+        Self::from(IterFn::from_fn(len, f))
+    }
 
-        let w_len = if bits_for_block.count_ones() == 1 {
-            bits_for_block.ilog2()
-        } else {
-            bits_for_block.ilog2() + 1
-        } as usize;
+    pub fn len(&self) -> usize {
+        self.bits
+    }
+}
 
-        let mut fi = PrefixSum::builder(bits, blocks);
-        let mut qi = PrefixSum::builder(1 << (bits_for_block / 2) + 1, blocks);
+impl<B> From<B> for BigRRR
+where
+    B: BlockIterator + Clone,
+{
+    fn from(mut blocks: B) -> Self {
+        // Register blocks in table
+        let mut tables = PTables::builder();
+        for block in blocks.clone() {
+            tables.register_block(block);
+        }
+
+        // Use table to created the pi and qi
+        let mut fi = PrefixSum::builder();
+        let mut qi = PrefixSum::builder();
         let mut pi = BitArray::builder();
+        while let Some(block) = blocks.next() {
+            let wx = block.count_ones() as u64;
 
-        let mut tables = PTables::builder(w_len, blocks);
+            let px = tables.block_pointer(block);
+            let sx = px.bit_width();
 
-        let mut index = 0;
-        loop {
-            if index >= bits {
-                break;
-            }
-
-            let block_x = bitarray::raw::read_bits(bytes, index, bits_for_block);
-
-            let wx = block_x.count_ones();
-            let (sx, px) = tables.register_bits(wx as usize, block_x);
-
-            fi.push(wx as usize);
-            qi.push(sx as usize);
-            pi.push(sx, px);
-
-            index += bits_for_block;
+            fi.push(wx as u64);
+            qi.push(sx as u64);
+            pi.push(sx as usize, px);
         }
 
         Self {
@@ -69,21 +79,15 @@ impl BigRRR {
             pi: pi.build(),
 
             tables: tables.build(),
-
-            bits,
-            bits_for_block: bits_for_block as u8,
+            bits: blocks.total_bits(),
         }
-    }
-
-    pub fn len(&self) -> usize {
-        self.bits
     }
 }
 
 impl BitRank for BigRRR {
     fn rank_1(&self, i: usize) -> usize {
-        let x = i / self.bits_for_block as usize;
-        let xu = x * self.bits_for_block as usize;
+        let x = i / 64 as usize;
+        let xu = x * 64 as usize;
 
         let fx = self.fi.get(x);
         let wx = self.fi.get(x + 1) - fx;
@@ -91,11 +95,10 @@ impl BitRank for BigRRR {
         let qx = self.qi.get(x);
         let sx = self.qi.get(x + 1) - qx;
 
-        let px_pointer = self.pi.read_many(qx, sx);
-        let px_value = self.tables.get_bits(wx, px_pointer);
+        let px_pointer = self.pi.read_many(qx as usize, sx as usize);
+        let px_block = self.tables.block_from(wx as usize, px_pointer);
 
-        let pi_rank = (px_value >> (self.bits_for_block as usize - (i - xu) + 1)).count_ones();
-        fx + pi_rank as usize
+        fx as usize + px_block.rank_1(i - xu)
     }
 
     fn rank_0(&self, i: usize) -> usize {

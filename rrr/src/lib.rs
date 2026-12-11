@@ -12,3 +12,5 @@ pub use rank::BitRank;
 
 mod select;
 pub use select::BitSelect;
+
+pub mod iter;
